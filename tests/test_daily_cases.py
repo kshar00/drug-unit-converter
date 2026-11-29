@@ -221,3 +221,23 @@ def test_jw_line_that_also_carries_rt_counts_as_waste_not_a_second_rt_side(tmp_p
     assert "duplicate_side" not in codes and "waste_only" not in codes and "duplicate_waste" not in codes
     assert r.confidence == "High"
     assert [(s.role, s.hcpcs_units, s.ndc_units) for s in g.lines] == [("RT", 35, 14), ("waste", 5, 2)]
+
+
+def test_patient_columns_refused_before_any_row_is_read_and_all_are_named():
+    """CSV columns like cardholder, subscriber, address, phone or birth date are refused even on an empty frame, all named at once."""
+    from converter.convert import PatientDataError
+
+    patient_cols = ["Cardholder ID", "Subscriber_ID", "Home Address", "Phone", "Date of Birth", "RxNumber"]
+    df = pd.DataFrame(columns=["claim_id", "ndc", "Billed Units", "Admin Fee", *patient_cols])
+    assert df.empty
+    with pytest.raises(PatientDataError) as exc:
+        lines_from_dataframe(df)
+    message = str(exc.value)
+    for col in patient_cols:
+        assert col in message
+    # claim-level columns that are not patient data are not named
+    for col in ["claim_id", "Billed Units", "Admin Fee"]:
+        assert repr(col) not in message
+    # without the patient columns, the same frame reads cleanly (no rows, no errors)
+    lines, errors, _ = lines_from_dataframe(pd.DataFrame(columns=["claim_id", "ndc", "Billed Units", "Admin Fee"]))
+    assert lines == [] and errors == []
