@@ -241,3 +241,34 @@ def test_patient_columns_refused_before_any_row_is_read_and_all_are_named():
     # without the patient columns, the same frame reads cleanly (no rows, no errors)
     lines, errors, _ = lines_from_dataframe(pd.DataFrame(columns=["claim_id", "ndc", "Billed Units", "Admin Fee"]))
     assert lines == [] and errors == []
+
+
+def test_missing_cms_billing_units_fall_back_to_strength_but_not_for_up_to_descriptors():
+    """With no CMS billing units the factor comes from FDA strength (penalty); an 'UP TO' descriptor can't, so no factor (edge)."""
+    from converter.crosswalk import estimate_factor
+
+    # 2 x 4 mL vials at 25 mg/mL; blank CMS cells arrive from pandas as NaN
+    pkg = dict(pkg_qty=8, ncpdp_unit="ML", strength="25", strength_unit="mg/mL")
+    nan = float("nan")
+
+    def estimate(dosage, bill_units=nan, bill_units_pkg=nan):
+        est = estimate_factor(dict(hcpcs="J1234", hcpcs_dosage=dosage, pkg_size=4, pkg_qty=2,
+                                   bill_units=bill_units, bill_units_pkg=bill_units_pkg), pkg)
+        return est, {i.code: i.severity for i in est.issues}
+
+    # 25 mg/mL over 10 mg per unit = 2.5 units/mL; strength must not also be reported as confirming itself
+    est, issues = estimate("10 MG")
+    assert (est.factor, est.factor_source) == (2.5, "strength")
+    assert (est.ndc_units_per_package, est.hcpcs_units_per_package) == (8, 20)
+    assert issues == {"strength_only": "penalty"}
+
+    # "UP TO 10 MG" is one unit for any dose up to 10 mg, so dividing the strength would be wrong
+    est, issues = estimate("UP TO 10 MG")
+    assert est.factor is None and est.factor_source is None and est.hcpcs_units_per_package is None
+    assert issues == {"no_factor": "edge"}
+
+    # with either CMS figure present, that one is used and strength independently confirms it
+    for kwargs, source in (({"bill_units": 10}, "cms_items"), ({"bill_units_pkg": 20}, "cms_package")):
+        est, issues = estimate("10 MG", **kwargs)
+        assert (est.factor, est.factor_source) == (2.5, source)
+        assert issues == {"cms_partial": "penalty", "strength_confirms": "info"}
