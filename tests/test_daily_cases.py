@@ -272,3 +272,48 @@ def test_missing_cms_billing_units_fall_back_to_strength_but_not_for_up_to_descr
         est, issues = estimate("10 MG", **kwargs)
         assert (est.factor, est.factor_source) == (2.5, source)
         assert issues == {"cms_partial": "penalty", "strength_confirms": "info"}
+
+
+def test_nadac_applies_from_its_effective_date_and_restated_price_wins_the_tie(tmp_path):
+    """A NADAC price counts from its effective date itself, the newest file wins a same-date restatement, and confidence follows."""
+    from datetime import date
+
+    from converter.convert import convert_line
+    from tests.store_builder import build_store, nadac, product, xw
+
+    # 4 mL vial at 25 mg/mL, 1 mg per HCPCS unit; no ASP price, so NADAC is the only reference
+    ndc = "11111-0001-01"
+    ref = build_store(
+        tmp_path,
+        [product(ndc, "1 VIAL, SINGLE-DOSE in 1 CARTON (11111-0001-01)  / 4 mL in 1 VIAL, SINGLE-DOSE",
+                 strength="25", strength_unit="mg/mL")],
+        [xw(ndc, "J1234", "1 MG", 4, 1, 100, 100)],
+        nadac_rows=[
+            # the restated November price sits between the other rows, so load order can't pick it by luck
+            nadac(ndc, 250, "ML", "2026-11-01", as_of="2026-11-04"),
+            nadac(ndc, 160, "ML", "2026-11-01", as_of="2026-11-11"),
+            nadac(ndc, 100, "ML", "2026-10-01", as_of="2026-10-07"),
+        ],
+    )
+
+    def convert(dos):
+        # 8 mL = 2 whole vials, paid at exactly $160 per mL
+        r = convert_line(ClaimLine(ndc=ndc, quantity=8, hcpcs="J1234", date_of_service=dos, ingredient_cost=1280), ref)
+        assert (r.inferred_basis, r.ndc_units, r.hcpcs_units) == ("NDC", 8, 200)
+        assert "nadac_after_dos" not in {i.code for i in r.issues}
+        (price,) = r.price_summary
+        assert (price["reference"], price["implied_price"]) == ("NADAC", 160)
+        return r, price
+
+    with ref:
+        # on the effective date (and with no date at all) the restated $160 applies
+        for dos in (date(2026, 11, 1), None):
+            r, price = convert(dos)
+            assert (price["reference_price"], price["variance_pct"], price["within_band"]) == (160, 0, True)
+            assert (r.financial_check.verdict, r.confidence) == ("NDC", "High")
+
+        # one day earlier the October $100 still applies: +60% fits neither reading, so Medium drops to Low
+        r, price = convert(date(2026, 10, 31))
+        assert (price["reference_price"], price["variance_pct"], price["within_band"]) == (100, 60, False)
+        assert (r.financial_check.verdict, r.confidence) == ("NEITHER", "Low")
+        assert not r.basis_is_guess
