@@ -317,3 +317,54 @@ def test_nadac_applies_from_its_effective_date_and_restated_price_wins_the_tie(t
         assert (price["reference_price"], price["variance_pct"], price["within_band"]) == (100, 60, False)
         assert (r.financial_check.verdict, r.confidence) == ("NEITHER", "Low")
         assert not r.basis_is_guess
+
+
+def test_kp_kq_partners_link_only_within_the_same_claim_and_date_of_service(tmp_path):
+    """KP and KQ lines on different claims, or on another DOS of the same claim, are not linked: each is unpaired."""
+    from datetime import date
+
+    from converter.aggregate import convert_lines
+    from tests.store_builder import asp, build_store, product, xw
+
+    combo = "00487-9801-30"  # albuterol 2.5 mg + ipratropium 0.5 mg per 3 mL vial, 30 vials
+    store = build_store(
+        tmp_path,
+        [product(combo, "30 VIAL in 1 CARTON (0487-9801-30)  / 3 mL in 1 VIAL", name="Combotest",
+                 form="SOLUTION", strength="2.5; .5", strength_unit="mg/3mL; mg/3mL")],
+        [xw(combo, "J7613", "1 MG", 3, 30, 2.5, 75, "Combotest"),
+         xw(combo, "J7644", "1 MG", 3, 30, 0.5, 15, "Combotest")],
+        [asp("J7613", 0.05), asp("J7644", 0.25)],
+    )
+    d1, d2 = date(2026, 11, 5), date(2026, 11, 6)
+
+    def line(q, hcpcs, mod, claim, dos, price):
+        return ClaimLine(ndc=combo, quantity=q, hcpcs=hcpcs, modifiers=(mod,), date_of_service=dos,
+                         claim_id=claim, allowed_amount=q * price)
+
+    try:
+        # same DOS, different claims
+        cross_claim = convert_lines([line(75, "J7613", "KP", "SYN-KP1", d1, 0.05),
+                                     line(15, "J7644", "KQ", "SYN-KQ1", d1, 0.25)], store)
+        # same claim, different DOS
+        cross_day = convert_lines([line(75, "J7613", "KP", "SYN-KPQ", d1, 0.05),
+                                   line(15, "J7644", "KQ", "SYN-KPQ", d2, 0.25)], store)
+        # control: same claim and DOS links them
+        paired = convert_lines([line(75, "J7613", "KP", "SYN-KPQ", d1, 0.05),
+                                line(15, "J7644", "KQ", "SYN-KPQ", d1, 0.25)], store)
+    finally:
+        store.close()
+
+    for groups in (cross_claim, cross_day):
+        assert len(groups) == 2
+        for g in groups:
+            codes = {i.code for i in g.result.issues}
+            assert g.related == []
+            assert "multi_drug_unpaired" in codes
+            # no partner, so no cross-line reconciliation either way
+            assert not codes & {"resolved_by_partner", "multi_drug_consistent", "multi_drug_mismatch"}
+
+    kp, kq = paired
+    assert kp.related == [kq.key] and kq.related == [kp.key]
+    for g in paired:
+        codes = {i.code for i in g.result.issues}
+        assert "multi_drug_unpaired" not in codes and "multi_drug_consistent" in codes
