@@ -368,3 +368,24 @@ def test_kp_kq_partners_link_only_within_the_same_claim_and_date_of_service(tmp_
     for g in paired:
         codes = {i.code for i in g.result.issues}
         assert "multi_drug_unpaired" not in codes and "multi_drug_consistent" in codes
+
+
+def test_uom_hint_adds_one_point_cannot_overturn_structure_and_skips_impossible_reading():
+    """A unit-of-measure hint is worth +1: it loses to a +2 structural lead and is never given to an infeasible reading."""
+    # 100 mg / 4 mL vial, 1 mg HCPCS unit: 25 HCPCS units per mL
+    vial = FactorEstimate(
+        hcpcs="J9999", short_description=None, hcpcs_dosage="1 MG", drug_name=None, ndc_unit="ML", factor=25,
+        ndc_units_per_item=4, ndc_units_per_package=4, hcpcs_units_per_package=100, factor_source="cms",
+    )
+    # 8 = two whole 4 mL vials (NDC score 4) vs 0.08 of a vial (HCPCS score 2): a hint of HCPCS only narrows the gap
+    d = decide(8, vial, uom_hint="HCPCS")
+    assert (d.readings["NDC"].score, d.readings["HCPCS"].score) == (4, 3)
+    assert "matches the claim's unit of measure" in d.readings["HCPCS"].passed
+    assert (d.basis, d.level) == ("NDC", "Medium")
+    # 2.5 can't be HCPCS units (not whole), so the HCPCS hint is not credited at all
+    d = decide(2.5, vial, uom_hint="HCPCS")
+    assert not d.readings["HCPCS"].feasible
+    assert "matches the claim's unit of measure" not in d.readings["HCPCS"].passed
+    assert (d.basis, d.level) == ("NDC", "Medium")
+    # an unknown hint value is ignored rather than raising
+    assert decide(8, vial, uom_hint="EA").readings["NDC"].score == 4
