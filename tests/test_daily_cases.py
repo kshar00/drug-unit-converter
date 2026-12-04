@@ -389,3 +389,34 @@ def test_uom_hint_adds_one_point_cannot_overturn_structure_and_skips_impossible_
     assert (d.basis, d.level) == ("NDC", "Medium")
     # an unknown hint value is ignored rather than raising
     assert decide(8, vial, uom_hint="EA").readings["NDC"].score == 4
+
+
+def test_structural_package_range_is_inclusive_and_whole_items_use_relative_tolerance():
+    """Typical package range 0.01-12 is inclusive; whole items allow 1% relative slack, HCPCS units allow none."""
+    from converter.infer import structural_readings
+
+    # 10-count carton of single items, HCPCS per 1/10 of an item: NDC reading -> items = q, packages = q / 10
+    carton = FactorEstimate(
+        hcpcs="J9999", short_description=None, hcpcs_dosage="1 MG", drug_name=None, ndc_unit="EA",
+        factor=10, ndc_units_per_item=1, ndc_units_per_package=10, hcpcs_units_per_package=100,
+        factor_source="cms",
+    )
+
+    def ndc(q):
+        return structural_readings(q, carton)["NDC"]
+
+    # upper edge: exactly 12 packages is typical (+2), 12.1 is not
+    assert ndc(120).score == 4
+    over = ndc(121)
+    assert over.score == 2 and any("unusually large" in f for f in over.failed)
+    # lower edge: exactly 0.01 of a package is typical, below it is a sliver
+    assert any("typical size" in p for p in ndc(0.1).passed)
+    under = ndc(0.09)
+    assert under.score == 0 and any(f.startswith("only 0.009 of a package") for f in under.failed)
+
+    # whole-item tolerance scales with the count: 1.009 and 100.9 items are whole, 1.1 is not
+    assert any("whole items" in p for p in ndc(1.009).passed)
+    assert any("whole items" in p for p in ndc(100.9).passed)
+    assert any("not a whole number" in f for f in ndc(1.1).failed)
+    # ...but HCPCS units get no slack: 100.9 read as HCPCS units is impossible
+    assert not structural_readings(100.9, carton)["HCPCS"].feasible
