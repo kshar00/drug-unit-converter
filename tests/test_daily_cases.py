@@ -420,3 +420,27 @@ def test_structural_package_range_is_inclusive_and_whole_items_use_relative_tole
     assert any("not a whole number" in f for f in ndc(1.1).failed)
     # ...but HCPCS units get no slack: 100.9 read as HCPCS units is impossible
     assert not structural_readings(100.9, carton)["HCPCS"].feasible
+
+
+def test_package_parsing_handles_thousands_commas_kilograms_bracket_units_and_float_noise():
+    """FDA package text with '1,000', kg, '[hp_X]' strengths and 0.1 mL x 3 parses to clean NCPDP quantities."""
+    from converter.ndc import parse_package_description
+
+    # thousands separator in the count: 1,000 tablets in one bottle
+    p = parse_package_description("1,000 TABLET in 1 BOTTLE (99999-0001-10)")
+    assert (p.package_quantity, p.ncpdp_unit) == (1000, "EA")
+    assert not p.warnings
+
+    # kilograms convert to GM: 2 jars of 1.5 kg = 3,000 GM
+    p = parse_package_description("2 JAR in 1 CARTON (99999-0002-01)  / 1.5 kg in 1 JAR")
+    assert (p.package_quantity, p.ncpdp_unit) == (3000, "GM")
+
+    # a bracketed homeopathic potency is a strength, so the 3 tubes are counted, not the potency
+    p = parse_package_description("3 TUBE in 1 CARTON (99999-0003-01)  / 30 [hp_X] in 1 TUBE")
+    assert (p.package_quantity, p.ncpdp_unit) == (3, "EA")
+    assert any("strength or duration" in n for n in p.notes)
+
+    # 3 x 0.1 mL would be 0.30000000000000004 in raw float maths; the parser rounds it to 0.3
+    p = parse_package_description("3 SYRINGE in 1 CARTON (99999-0004-01)  / .1 mL in 1 SYRINGE")
+    assert p.ncpdp_unit == "ML"
+    assert p.package_quantity == 0.3
