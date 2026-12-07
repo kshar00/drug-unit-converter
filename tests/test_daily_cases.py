@@ -444,3 +444,24 @@ def test_package_parsing_handles_thousands_commas_kilograms_bracket_units_and_fl
     p = parse_package_description("3 SYRINGE in 1 CARTON (99999-0004-01)  / .1 mL in 1 SYRINGE")
     assert p.ncpdp_unit == "ML"
     assert p.package_quantity == 0.3
+
+
+def test_ten_digit_ndc_candidates_dedupe_when_pad_positions_collide_and_keep_segment_order():
+    """Unhyphenated 10-digit NDCs list 4-4-2, 5-3-2, 5-4-1 candidates in order, deduped when zeros make them equal."""
+    from converter.ndc import normalize_ndc
+
+    # ordinary case: three distinct candidates, in 4-4-2 / 5-3-2 / 5-4-1 order
+    n = normalize_ndc("5551234567")
+    assert n.candidates == ("05551234567", "55512034567", "55512345607")
+
+    # a labeler of zeros makes the 4-4-2 and 5-3-2 paddings identical: only two candidates remain
+    n = normalize_ndc("0000012345")
+    assert n.candidates == ("00000012345", "00000123405")
+    assert n.is_ambiguous and n.source_format == "10-unhyphenated"
+
+    # an integer of 10 digits (no leading zero to lose) is read the same way as the string
+    assert normalize_ndc(5551234567).candidates == normalize_ndc("5551234567").candidates
+
+    # Unicode minus signs and spaces between hyphenated segments still give a clean 5-3-2 NDC
+    n = normalize_ndc("55512 − 345 − 67")
+    assert (n.ndc11, n.source_format) == ("55512034567", "5-3-2")
