@@ -465,3 +465,29 @@ def test_ten_digit_ndc_candidates_dedupe_when_pad_positions_collide_and_keep_seg
     # Unicode minus signs and spaces between hyphenated segments still give a clean 5-3-2 NDC
     n = normalize_ndc("55512 − 345 − 67")
     assert (n.ndc11, n.source_format) == ("55512034567", "5-3-2")
+
+
+def test_stale_nadac_fitting_neither_reading_does_not_conflict_with_a_decisive_asp():
+    """When ASP picks a reading and NADAC fits neither, the verdict follows ASP with no reference conflict or edge flag."""
+    # 100 mg / 4 mL vial, 1 mg HCPCS unit: 25 HCPCS units per mL; ASP $62.25 per unit
+    vial = FactorEstimate(
+        hcpcs="J9271", short_description=None, hcpcs_dosage="1 MG", drug_name=None, ndc_unit="ML", factor=25,
+        ndc_units_per_item=4, ndc_units_per_package=4, hcpcs_units_per_package=100, factor_source="cms",
+    )
+    asp = {"payment_limit": 62.25}
+    stale_nadac = {"nadac_per_unit": 3000.0, "pricing_unit": "ML"}  # far above 25 x 62.25 = 1,556.25 per mL
+    line = ClaimLine(ndc="00000000000", quantity=200, allowed_amount=12450.0)  # 200 mg at exactly ASP
+    d = decide(200, vial)
+    fc = financial_check(line, d.readings, "ML", asp, stale_nadac)
+
+    by_ref = {c.reference: c for c in fc.comparisons}
+    assert by_ref["ASP"].verdict() == "HCPCS"
+    assert by_ref["NADAC"].verdict() == "NEITHER"
+    # HCPCS reading = 8 mL -> $1,556.25 per mL, about -48% against the stale NADAC
+    assert by_ref["NADAC"].variance["HCPCS"] == pytest.approx(1556.25 / 3000 - 1)
+    # one decisive reference is enough: no conflict, no penalty, and NADAC's miss doesn't count as "near the edge"
+    assert fc.verdict == "HCPCS" and not fc.reference_conflict and not fc.near_edge
+    assert not any(i.code == "reference_conflict" for i in fc.issues)
+    rows = {r["reference"]: r for r in fc.summary("HCPCS")}
+    assert rows["ASP"]["within_band"] and rows["ASP"]["variance_pct"] == 0.0
+    assert not rows["NADAC"]["within_band"] and rows["NADAC"]["variance_pct"] == -48.1
