@@ -491,3 +491,28 @@ def test_stale_nadac_fitting_neither_reading_does_not_conflict_with_a_decisive_a
     rows = {r["reference"]: r for r in fc.summary("HCPCS")}
     assert rows["ASP"]["within_band"] and rows["ASP"]["variance_pct"] == 0.0
     assert not rows["NADAC"]["within_band"] and rows["NADAC"]["variance_pct"] == -48.1
+
+
+def test_from_mapping_drops_nan_and_blank_values_and_parses_pipe_modifiers_and_timestamps():
+    """CSV-style NaN / whitespace values count as missing (NaN quantity is refused); pipes split modifiers; timestamps keep the date."""
+    from datetime import date
+
+    nan = float("nan")
+    line = ClaimLine.from_mapping({
+        "ndc": "50242-0060-01", "quantity": 3.0, "hcpcs": "  J9035 ",
+        "modifiers": "jw|JZ  rt", "date_of_service": " 2026-11-02 00:00:00",
+        "ingredient_cost": nan, "allowed_amount": "   ", "billed_amount": "$2,000", "fee": None,
+        "unit_of_measure": "Each", "claim_id": nan, "line_no": " 2 ",
+    })
+    assert line.hcpcs == "J9035" and line.line_no == "2"
+    assert line.modifiers == ("JW", "JZ", "RT")
+    assert line.date_of_service == date(2026, 11, 2)
+    assert line.ingredient_cost is None and line.allowed_amount is None and line.fee is None
+    assert line.billed_amount == 2000.0
+    assert line.unit_of_measure == "EA"
+    assert line.claim_id is None  # a NaN claim ID means the line stands alone, not claim "nan"
+
+    # an empty-string unit of measure is dropped; a NaN quantity is as good as missing
+    assert ClaimLine.from_mapping({"ndc": "50242-0060-01", "quantity": "7", "unit_of_measure": ""}).unit_of_measure is None
+    with pytest.raises(ValueError, match="required"):
+        ClaimLine.from_mapping({"ndc": "50242-0060-01", "quantity": nan})
