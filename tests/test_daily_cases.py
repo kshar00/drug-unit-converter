@@ -516,3 +516,39 @@ def test_from_mapping_drops_nan_and_blank_values_and_parses_pipe_modifiers_and_t
     assert ClaimLine.from_mapping({"ndc": "50242-0060-01", "quantity": "7", "unit_of_measure": ""}).unit_of_measure is None
     with pytest.raises(ValueError, match="required"):
         ClaimLine.from_mapping({"ndc": "50242-0060-01", "quantity": nan})
+
+
+def test_unpriced_multi_hcpcs_ranks_by_structure_ties_keep_crosswalk_order_and_skip_factorless_rows():
+    """Without prices, several HCPCS codes are ranked by structural fit; ties keep crosswalk order; rows with no factor are dropped."""
+    from converter.convert import _pick_candidate
+
+    def cand(code, factor):
+        # 2 mL single vial; factor = HCPCS units per mL (None = CMS row with no usable factor)
+        return FactorEstimate(
+            hcpcs=code, short_description=None, hcpcs_dosage="1 MG", drug_name=None, ndc_unit="ML", factor=factor,
+            ndc_units_per_item=2, ndc_units_per_package=2,
+            hcpcs_units_per_package=None if factor is None else 2 * factor, factor_source="cms",
+        )
+
+    broken, per_mg, per_10mg = cand("J1111", None), cand("J3333", 50), cand("J2222", 5)
+    order = [broken, per_mg, per_10mg]
+
+    # 50: as J2222 units that is 10 mL = 5 whole vials (score 4); as J3333 units only half a vial (best 2)
+    issues = []
+    assert _pick_candidate(order, ClaimLine(ndc="x", quantity=50), Settings(), issues) is per_10mg
+    (multi,) = [i for i in issues if i.code == "multiple_hcpcs"]
+    assert multi.severity == "edge"
+    assert "maps to 2 HCPCS codes (J3333, J2222)" in multi.message  # the factor-less J1111 is not counted
+    assert "ranked J2222, J3333" in multi.message and "picked J2222 on structural fit" in multi.message
+
+    # 4: 2 whole vials as NDC units under both codes, a structural tie -> first usable crosswalk row wins
+    issues = []
+    assert _pick_candidate(order, ClaimLine(ndc="x", quantity=4), Settings(), issues) is per_mg
+    assert "ranked J3333, J2222" in issues[0].message
+
+    # one usable row left after dropping the factor-less one: no ranking, no edge flag
+    issues = []
+    assert _pick_candidate([broken, per_10mg], ClaimLine(ndc="x", quantity=50), Settings(), issues) is per_10mg
+    assert issues == []
+    # and nothing usable at all gives no candidate
+    assert _pick_candidate([broken], ClaimLine(ndc="x", quantity=50), Settings(), []) is None
