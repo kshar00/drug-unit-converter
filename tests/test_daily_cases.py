@@ -552,3 +552,42 @@ def test_unpriced_multi_hcpcs_ranks_by_structure_ties_keep_crosswalk_order_and_s
     assert issues == []
     # and nothing usable at all gives no candidate
     assert _pick_candidate([broken], ClaimLine(ndc="x", quantity=50), Settings(), []) is None
+
+
+def test_delisted_fda_ndc_still_converts_with_info_note_and_active_listing_wins(tmp_path):
+    """An NDC only in the FDA excluded file converts with an info note and no confidence loss; an active listing wins."""
+    from datetime import date
+
+    from converter.convert import convert_line
+    from tests.store_builder import asp, build_store, product, xw
+
+    old, both = "50242-0070-01", "50242-0080-01"  # 100 mg / 4 mL vials, HCPCS per 10 mg: 2.5 HCPCS units per mL
+    desc4 = "1 VIAL, SINGLE-DOSE in 1 CARTON ({})  / 4 mL in 1 VIAL, SINGLE-DOSE"
+    store = build_store(
+        tmp_path,
+        [product(old, desc4.format(old), name="Oldtest", strength="25", strength_unit="mg/mL", source="excluded"),
+         # same NDC listed twice: an older excluded 10 mL record and the current active 4 mL record
+         product(both, "1 VIAL, SINGLE-DOSE in 1 CARTON  / 10 mL in 1 VIAL, SINGLE-DOSE",
+                 name="Bothtest", strength="25", strength_unit="mg/mL", source="excluded"),
+         product(both, desc4.format(both), name="Bothtest", strength="25", strength_unit="mg/mL")],
+        [xw(old, "J9035", "10 MG", 4, 1, 10, 10, "Oldtest"), xw(both, "J9035", "10 MG", 4, 1, 10, 10, "Bothtest")],
+        [asp("J9035", 75.49, "10 MG")],
+    )
+    try:
+        def run(ndc):
+            # 40 HCPCS units = 16 mL = 4 whole vials, allowed amount matches ASP
+            return convert_line(ClaimLine(ndc=ndc, quantity=40, hcpcs="J9035", allowed_amount=40 * 75.49,
+                                          date_of_service=date(2026, 11, 5)), store)
+
+        r_old, r_both = run(old), run(both)
+    finally:
+        store.close()
+
+    issues = {i.code: i.severity for i in r_old.issues}
+    assert issues["fda_excluded"] == "info"
+    assert (r_old.inferred_basis, r_old.hcpcs_units, r_old.ndc_units, r_old.package_size) == ("HCPCS", 40, 16, 4)
+    # price decides (both readings are whole vials); the delisting note costs nothing versus the active twin
+    assert r_old.confidence == r_both.confidence == "Medium"
+    # the active 4 mL listing outranks the excluded 10 mL one, so no delisting note and the 4 mL package is used
+    assert "fda_excluded" not in {i.code for i in r_both.issues}
+    assert (r_both.inferred_basis, r_both.ndc_units, r_both.package_size) == ("HCPCS", 16, 4)
