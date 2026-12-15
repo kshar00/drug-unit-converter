@@ -591,3 +591,37 @@ def test_delisted_fda_ndc_still_converts_with_info_note_and_active_listing_wins(
     # the active 4 mL listing outranks the excluded 10 mL one, so no delisting note and the 4 mL package is used
     assert "fda_excluded" not in {i.code for i in r_both.issues}
     assert (r_both.inferred_basis, r_both.ndc_units, r_both.package_size) == ("HCPCS", 16, 4)
+
+
+def test_lowercase_hcpcs_and_modifiers_still_group_roll_up_and_dedupe_uppercased(tmp_path):
+    """A JW line keyed in lower case (" j9035 ", "jw") joins its administered line; merged modifiers are uppercased and deduped."""
+    from datetime import date
+
+    from converter.aggregate import convert_lines, group_lines, role
+    from tests.store_builder import build_store, product, xw
+
+    bev = "50242-0060-01"  # 100 mg / 4 mL single-dose vial, J9035 per 10 mg: 2.5 HCPCS units per mL
+    store = build_store(
+        tmp_path,
+        [product(bev, "1 VIAL, SINGLE-DOSE in 1 CARTON (50242-060-01)  / 4 mL in 1 VIAL, SINGLE-DOSE",
+                 name="Bevtest", strength="25", strength_unit="mg/mL")],
+        [xw(bev, "J9035", "10 MG", 4, 1, 10, 10, "Bevtest")],
+    )
+    dos = date(2026, 11, 5)
+    admin = ClaimLine(ndc=bev, quantity=35, hcpcs="J9035", modifiers=("kx",), date_of_service=dos,
+                      claim_id="SYN-CASE", line_no=1)
+    waste = ClaimLine(ndc="50242006001", quantity=5, hcpcs=" j9035 ", modifiers=("jw", "KX"), date_of_service=dos,
+                      claim_id="SYN-CASE", line_no=2)
+    try:
+        assert role(waste) == "waste"
+        assert [len(m) for _, m in group_lines([admin, waste])] == [2]
+        (g,) = convert_lines([admin, waste], store)
+    finally:
+        store.close()
+
+    r = g.result
+    assert g.aggregated and r.line.quantity == 40 and r.line.line_no == "1,2"
+    assert r.line.modifiers == ("KX", "JW") and r.line.hcpcs == "J9035"
+    # unpriced: the JW structural check (0.5 vial wasted vs 1.25) decides HCPCS units
+    assert (r.inferred_basis, r.hcpcs_units, r.ndc_units, r.confidence) == ("HCPCS", 40, 16, "Medium")
+    assert [(s.role, s.hcpcs_units, s.ndc_units) for s in g.lines] == [("administered", 35, 14), ("waste", 5, 2)]
