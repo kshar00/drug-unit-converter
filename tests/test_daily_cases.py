@@ -625,3 +625,33 @@ def test_lowercase_hcpcs_and_modifiers_still_group_roll_up_and_dedupe_uppercased
     # unpriced: the JW structural check (0.5 vial wasted vs 1.25) decides HCPCS units
     assert (r.inferred_basis, r.hcpcs_units, r.ndc_units, r.confidence) == ("HCPCS", 40, 16, "Medium")
     assert [(s.role, s.hcpcs_units, s.ndc_units) for s in g.lines] == [("administered", 35, 14), ("waste", 5, 2)]
+
+
+def test_factor_one_either_basis_survives_any_price_verdict_and_both_fit_keeps_structural_level():
+    """Factor 1 (EITHER) is High with a clean price fit, Medium when soft or fitting neither; a BOTH verdict leaves structure as is."""
+    from converter.financial import FinancialCheck
+    from converter.infer import Reading, StructuralDecision, combine
+
+    def readings():
+        return {b: Reading(b, 10, 10, 10, 1) for b in ("NDC", "HCPCS")}
+
+    either = StructuralDecision("EITHER", "High", "factor 1: both readings agree", readings())
+
+    def fc(verdict, **kw):
+        return FinancialCheck(verdict=verdict, reason=f"price says {verdict}", **kw)
+
+    # a clean fit for either reading (or both) confirms the factor-1 result at High
+    for v in ("NDC", "HCPCS", "BOTH"):
+        assert combine(either, fc(v))[:2] == ("EITHER", "High")
+    # soft financial evidence (near the band edge, or a billed charge) caps it at Medium
+    assert combine(either, fc("BOTH", near_edge=True))[:2] == ("EITHER", "Medium")
+    assert combine(either, fc("HCPCS", one_sided=True))[:2] == ("EITHER", "Medium")
+    # a price that fits neither reading costs one level but the basis is unchanged: both readings are the same number
+    basis, level, reasons = combine(either, fc("NEITHER"))
+    assert (basis, level) == ("EITHER", "Medium") and reasons == ["factor 1: both readings agree", "price says NEITHER"]
+
+    # when the price fits both readings it cannot separate them: the structural basis and level pass through untouched
+    medium = StructuralDecision("NDC", "Medium", "whole vials", readings())
+    assert combine(medium, fc("BOTH"))[:2] == ("NDC", "Medium")
+    undecided = StructuralDecision(None, "Low", "tie", readings())
+    assert combine(undecided, fc("BOTH"))[:2] == (None, "Low")
