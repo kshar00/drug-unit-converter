@@ -655,3 +655,50 @@ def test_factor_one_either_basis_survives_any_price_verdict_and_both_fit_keeps_s
     assert combine(medium, fc("BOTH"))[:2] == ("NDC", "Medium")
     undecided = StructuralDecision(None, "Low", "tie", readings())
     assert combine(undecided, fc("BOTH"))[:2] == (None, "Low")
+
+
+def test_jz_partial_vial_penalty_applies_to_single_use_wording_but_not_multi_dose_or_plain_vials(tmp_path):
+    """JZ on a partial vial is penalised for 'SINGLE-USE' vials too, but never for multi-dose or unlabelled vials."""
+    from converter.aggregate import convert_lines
+    from tests.store_builder import asp, build_store, product, xw
+
+    # three 100 mg / 4 mL vials of the same synthetic drug, J9035 per 10 mg (2.5 HCPCS units per mL)
+    single_use = "50242-0061-01"
+    multi_dose = "50242-0062-01"
+    plain = "50242-0063-01"
+    descs = {
+        single_use: "1 VIAL, SINGLE-USE in 1 CARTON (50242-061-01)  / 4 mL in 1 VIAL, SINGLE-USE",
+        multi_dose: "1 VIAL, MULTI-DOSE in 1 CARTON (50242-062-01)  / 4 mL in 1 VIAL, MULTI-DOSE",
+        plain: "1 VIAL in 1 CARTON (50242-063-01)  / 4 mL in 1 VIAL",
+    }
+    store = build_store(
+        tmp_path,
+        [product(n, d, name="Vialtest", strength="25", strength_unit="mg/mL") for n, d in descs.items()],
+        [xw(n, "J9035", "10 MG", 4, 1, 10, 10, "Vialtest") for n in descs],
+        [asp("J9035", 75.49, "10 MG")],
+    )
+
+    def run(ndc, mods):
+        # 35 HCPCS units = 14 mL = 3.5 vials; allowed amount priced at ASP so the HCPCS reading wins on price
+        (g,) = convert_lines([ClaimLine(ndc=ndc, quantity=35, hcpcs="J9035", modifiers=mods,
+                                        allowed_amount=round(35 * 75.49, 2))], store)
+        return g.result
+
+    try:
+        results = {n: run(n, ("JZ",)) for n in descs}
+        unmodified = {n: run(n, ()) for n in descs}
+    finally:
+        store.close()
+
+    for r in results.values():
+        assert (r.inferred_basis, r.hcpcs_units, r.ndc_units) == ("HCPCS", 35, 14)
+    codes = {n: {i.code for i in r.issues} for n, r in results.items()}
+    # 'SINGLE-USE' counts as single-dose: JZ with 3.5 vials means a JW line may be missing, one level down
+    assert "jz_partial_vial" in codes[single_use]
+    assert results[single_use].confidence == "Low"
+    # multi-dose and unlabelled vials can legitimately be partly used: no penalty, price-only Medium stands
+    for n in (multi_dose, plain):
+        assert "jz_partial_vial" not in codes[n]
+        assert results[n].confidence == "Medium"
+    # likewise the "no JW/JZ modifier" note is only raised for the single-use vial
+    assert [n for n, r in unmodified.items() if "waste_modifier_missing" in {i.code for i in r.issues}] == [single_use]
