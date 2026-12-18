@@ -702,3 +702,66 @@ def test_jz_partial_vial_penalty_applies_to_single_use_wording_but_not_multi_dos
         assert results[n].confidence == "Medium"
     # likewise the "no JW/JZ modifier" note is only raised for the single-use vial
     assert [n for n, r in unmodified.items() if "waste_modifier_missing" in {i.code for i in r.issues}] == [single_use]
+
+
+def test_report_rows_hide_info_flags_name_kp_kq_partners_and_break_down_each_eye(tmp_path):
+    """Batch report: group flags list only penalty/edge codes, KP/KQ rows name their partner, line rows split per eye."""
+    from datetime import date
+
+    from converter.aggregate import convert_lines
+    from converter.report import group_rows, line_rows
+    from tests.store_builder import asp, build_store, product, xw
+
+    eye = "61755-0005-02"  # 2 mg / 0.05 mL single-dose vial, J0178 per 1 mg (40 HCPCS units per mL)
+    combo = "00487-9801-30"  # 30 x 3 mL vials, albuterol 2.5 mg + ipratropium 0.5 mg per vial
+    store = build_store(
+        tmp_path,
+        [product(eye, "1 VIAL, SINGLE-DOSE in 1 CARTON (61755-005-02)  / .05 mL in 1 VIAL, SINGLE-DOSE",
+                 name="Eyetest", strength="40", strength_unit="mg/mL"),
+         product(combo, "30 VIAL in 1 CARTON (0487-9801-30)  / 3 mL in 1 VIAL", name="Combotest",
+                 form="SOLUTION", strength="2.5; .5", strength_unit="mg/3mL; mg/3mL")],
+        [xw(eye, "J0178", "1 MG", 0.05, 1, 2, 2, "Eyetest"),
+         xw(combo, "J7613", "1 MG", 3, 30, 2.5, 75, "Combotest"),
+         xw(combo, "J7644", "1 MG", 3, 30, 0.5, 15, "Combotest")],
+        [asp("J0178", 900.0), asp("J7613", 0.05), asp("J7644", 0.25)],
+    )
+    dos = date(2026, 11, 5)
+
+    def ln(q, hcpcs, mods, ndc, claim, amount):
+        return ClaimLine(ndc=ndc, quantity=q, hcpcs=hcpcs, modifiers=tuple(mods), date_of_service=dos,
+                         claim_id=claim, allowed_amount=amount)
+
+    lines = [
+        # two RT lines (one with an extra KX) and one LT line for the same injection
+        ln(2, "J0178", ["RT"], eye, "E1", 1800), ln(2, "J0178", ["RT", "KX"], eye, "E1", 1800),
+        ln(2, "J0178", ["LT"], eye, "E1", 1800),
+        ln(75, "J7613", ["KP"], combo, "K1", 3.75), ln(15, "J7644", ["KQ"], combo, "K1", 3.75),
+    ]
+    try:
+        groups = convert_lines(lines, store)
+    finally:
+        store.close()
+
+    out = group_rows(groups)
+    assert out["claim_id"].tolist() == ["E1", "K1", "K1"]
+    eye_row, kp_row, kq_row = (out.iloc[i] for i in range(3))
+    # the eye group sums 6 units across 3 lines; modifiers are listed once each in first-seen order
+    assert (eye_row.modifiers, eye_row.quantity, eye_row.hcpcs_units, eye_row.lines_combined) == ("RT KX LT", 6, 6, 3)
+    assert eye_row.ndc_units == pytest.approx(0.15)
+    # 'aggregated' and 'strength_confirms' are info notes: only the duplicate-RT penalty reaches the flags column
+    assert eye_row["flags"] == "duplicate_side" and eye_row.confidence == "Medium"
+    assert pd.isna(eye_row.related)
+    # KP/KQ stay separate rows, each naming the partner HCPCS; the combination NDC is an edge case, so Low
+    assert (kp_row.hcpcs, kp_row.related, kp_row.lines_combined) == ("J7613", "J7644", 1)
+    assert (kq_row.hcpcs, kq_row.related) == ("J7644", "J7613")
+    assert kp_row["flags"] == kq_row["flags"] == "multi_strength"
+    assert kp_row.confidence == kq_row.confidence == "Low"
+    assert kp_row.ndc_units == pytest.approx(90, rel=1e-4) and kq_row.ndc_units == pytest.approx(90, rel=1e-4)
+
+    per_line = line_rows(groups)
+    assert len(per_line) == 5
+    # each eye line gets its own 2 units = 0.05 mL share; KP/KQ lines are 'administered' in their own group
+    assert per_line["role"].tolist() == ["RT", "RT", "LT", "administered", "administered"]
+    assert per_line["modifiers"].tolist()[:3] == ["RT", "RT KX", "LT"]
+    assert per_line["ndc_units"].tolist()[:3] == [0.05, 0.05, 0.05]
+    assert per_line["group_confidence"].tolist() == ["Medium", "Medium", "Medium", "Low", "Low"]
