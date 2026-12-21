@@ -765,3 +765,29 @@ def test_report_rows_hide_info_flags_name_kp_kq_partners_and_break_down_each_eye
     assert per_line["modifiers"].tolist()[:3] == ["RT", "RT KX", "LT"]
     assert per_line["ndc_units"].tolist()[:3] == [0.05, 0.05, 0.05]
     assert per_line["group_confidence"].tolist() == ["Medium", "Medium", "Medium", "Low", "Low"]
+
+
+def test_numeric_and_spaced_ndc_inputs_normalise_like_their_text_forms():
+    """Integer/float NDCs from spreadsheets and hyphenated NDCs with inner spaces normalise like clean text."""
+    from converter.ndc import NDCFormatError, normalize_ndc
+
+    # an 11-digit NDC read as a number keeps all digits and is not flagged
+    for raw in (31722070432, 31722070432.0):
+        n = normalize_ndc(raw)
+        assert (n.ndc11, n.source_format, n.warnings) == ("31722070432", "11", ())
+        assert n.hyphenated == "31722-0704-32"
+    # a 10-digit number is as ambiguous as the 10-digit text, with the same three padding candidates
+    as_int, as_text = normalize_ndc(3172270432), normalize_ndc("3172270432")
+    assert as_int.is_ambiguous and as_int.ndc11 is None
+    assert as_int.candidates == as_text.candidates == ("03172270432", "31722070432", "31722704302")
+    # spaces around the hyphens (copy-paste from a PDF) are ignored; the 5-3-2 product segment is padded
+    spaced = normalize_ndc(" 31722 - 704 - 32 ")
+    assert (spaced.ndc11, spaced.source_format, spaced.hyphenated) == ("31722070432", "5-3-2", "31722-0704-32")
+    # 6 digits is the shortest number still treated as a zero-stripped 11-digit NDC; 5 digits is refused
+    short = normalize_ndc(143361)
+    assert (short.ndc11, short.source_format) == ("00000143361", "short") and short.warnings
+    with pytest.raises(NDCFormatError):
+        normalize_ndc(43361)
+    # a numeric NDC with a fractional part is never rounded into an NDC
+    with pytest.raises(NDCFormatError):
+        normalize_ndc(31722070432.5)
