@@ -791,3 +791,50 @@ def test_numeric_and_spaced_ndc_inputs_normalise_like_their_text_forms():
     # a numeric NDC with a fractional part is never rounded into an NDC
     with pytest.raises(NDCFormatError):
         normalize_ndc(31722070432.5)
+
+
+def test_two_vial_sizes_of_one_hcpcs_on_a_claim_group_per_ndc_and_jw_joins_only_its_own_vial(tmp_path):
+    """Same claim + DOS + HCPCS but two NDCs (100 mg and 400 mg vials) form two groups; JW waste rolls up only with its NDC."""
+    from datetime import date
+
+    from converter.aggregate import convert_lines, group_lines
+    from tests.store_builder import asp, build_store, product, xw
+
+    small, large = "50242-0060-01", "50242-0061-01"  # 100 mg / 4 mL and 400 mg / 16 mL, J9035 per 10 mg
+    store = build_store(
+        tmp_path,
+        [product(small, "1 VIAL, SINGLE-DOSE in 1 CARTON (50242-060-01)  / 4 mL in 1 VIAL, SINGLE-DOSE",
+                 name="Bevtest", strength="25", strength_unit="mg/mL"),
+         product(large, "1 VIAL, SINGLE-DOSE in 1 CARTON (50242-061-01)  / 16 mL in 1 VIAL, SINGLE-DOSE",
+                 name="Bevtest", strength="25", strength_unit="mg/mL")],
+        [xw(small, "J9035", "10 MG", 4, 1, 10, 10, "Bevtest"),
+         xw(large, "J9035", "10 MG", 16, 1, 40, 40, "Bevtest")],
+        [asp("J9035", 75.49, "10 MG")],
+    )
+    dos = date(2026, 11, 5)
+
+    def line(ndc, q, mods=(), amount=None, n=None):
+        return ClaimLine(ndc=ndc, quantity=q, hcpcs="J9035", modifiers=tuple(mods), allowed_amount=amount,
+                         date_of_service=dos, claim_id="SYN-2VIAL", line_no=n)
+
+    # 450 mg dose: one full 100 mg vial (10 units) + 350 mg from a 400 mg vial (35 units) with 5 units JW
+    lines = [line(small, 10, amount=754.90, n=1), line(large, 35, amount=2642.15, n=2),
+             line(large, 5, ["JW"], 377.45, 3)]
+    try:
+        assert [len(m) for _, m in group_lines(lines)] == [1, 2]
+        g_small, g_large = convert_lines(lines, store)
+    finally:
+        store.close()
+
+    assert g_small.key[3] == "50242006001" and g_large.key[3] == "50242006101"
+    assert not g_small.aggregated and g_large.aggregated and g_large.result.line.line_no == "2,3"
+    # each group converts with its own package: 1 small vial, and 40 units = 16 mL = 1 large vial
+    s, l = g_small.result, g_large.result
+    assert (s.inferred_basis, s.hcpcs_units, s.ndc_units) == ("HCPCS", 10, 4)
+    assert (l.inferred_basis, l.hcpcs_units, l.ndc_units) == ("HCPCS", 40, 16)
+    assert l.line.allowed_amount == pytest.approx(3019.60)
+    assert [(x.role, x.hcpcs_units, x.ndc_units) for x in g_large.lines] == [("administered", 35, 14), ("waste", 5, 2)]
+    # the small-vial line is not mistaken for a lone JW group or a duplicate administered line
+    for r in (s, l):
+        codes = {i.code for i in r.issues}
+        assert not codes & {"waste_only", "duplicate_lines", "jw_and_jz"}
