@@ -838,3 +838,37 @@ def test_two_vial_sizes_of_one_hcpcs_on_a_claim_group_per_ndc_and_jw_joins_only_
     for r in (s, l):
         codes = {i.code for i in r.issues}
         assert not codes & {"waste_only", "duplicate_lines", "jw_and_jz"}
+
+
+def test_product_search_ranks_convertible_then_active_then_delisted_and_limit_keeps_the_best(tmp_path):
+    """Product search lists crosswalk packages first, then active, then delisted ones; the limit is applied after ranking."""
+    from tests.store_builder import build_store, product, xw
+
+    vial = "1 VIAL in 1 CARTON  / 10 mL in 1 VIAL"
+    delisted, active, by_generic, convertible = "11111-0001-01", "11111-0002-01", "11111-0003-01", "11111-0004-01"
+    # names and NDCs sort in the opposite order to the expected ranking, so only the tiers can explain it
+    store = build_store(
+        tmp_path,
+        [product(delisted, vial, name="Synthol A", source="excluded"),
+         product(active, vial, name="Synthol B"),
+         product(by_generic, vial, name="Brandex", generic="synthol acetate"),
+         product(convertible, vial, name="Synthol Z")],
+        # two HCPCS codes for one NDC must give one search row, not two
+        [xw(convertible, "J8888", "100 MG", 10, 1, 1, 1), xw(convertible, "J7777", "10 MG", 10, 1, 10, 10)],
+    )
+    try:
+        hits = store.search_products("  SYNTHOL ")
+        top = store.search_products("synthol", limit=1)
+        by_code = store.search_products("j7777")
+        unknown_code = store.search_products("J0000")
+    finally:
+        store.close()
+
+    # within the active tier, rows are alphabetical by brand name, even when the match was on the generic name
+    assert [h["proprietary_name"] for h in hits] == ["Synthol Z", "Brandex", "Synthol B", "Synthol A"]
+    assert [h["hcpcs"] for h in hits] == ["J7777, J8888", None, None, None]
+    assert [h["source"] for h in hits] == ["active", "active", "active", "excluded"]
+    assert [h["ndc11"] for h in top] == ["11111000401"]
+    # a code search finds the package through either of its codes and still lists both
+    assert [(h["ndc11"], h["hcpcs"]) for h in by_code] == [("11111000401", "J7777, J8888")]
+    assert unknown_code == []
