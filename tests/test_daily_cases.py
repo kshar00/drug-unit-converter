@@ -872,3 +872,47 @@ def test_product_search_ranks_convertible_then_active_then_delisted_and_limit_ke
     # a code search finds the package through either of its codes and still lists both
     assert [(h["ndc11"], h["hcpcs"]) for h in by_code] == [("11111000401", "J7777, J8888")]
     assert unknown_code == []
+
+
+def test_partly_filled_ingredient_cost_falls_back_to_allowed_and_zero_paid_waste_counts_as_present(tmp_path):
+    """A cost on only some group lines is dropped for the complete allowed amount; a $0.00 JW line is an amount, not a blank."""
+    from datetime import date
+
+    from converter.aggregate import convert_lines
+    from tests.store_builder import asp, build_store, product, xw
+
+    bev = "50242-0060-01"  # 100 mg / 4 mL single-dose vial, J9035 per 10 mg: 2.5 HCPCS units per mL
+    store = build_store(
+        tmp_path,
+        [product(bev, "1 VIAL, SINGLE-DOSE in 1 CARTON  / 4 mL in 1 VIAL, SINGLE-DOSE",
+                 name="Bevtest", strength="25", strength_unit="mg/mL")],
+        [xw(bev, "J9035", "10 MG", 4, 1, 10, 10, "Bevtest")],
+        [asp("J9035", 80, "10 MG")],
+    )
+
+    def claim(waste_allowed):
+        common = dict(ndc=bev, hcpcs="J9035", date_of_service=date(2026, 11, 5), claim_id="SYN-PARTIAL")
+        # ingredient cost sits on the administered line only, and would imply a nonsense price if used
+        return [ClaimLine(quantity=35, ingredient_cost=9999.0, allowed_amount=2800.0, **common),
+                ClaimLine(quantity=5, modifiers=("JW",), allowed_amount=waste_allowed, **common)]
+
+    try:
+        (zero_paid,) = convert_lines(claim(0.0), store)
+        (blank,) = convert_lines(claim(None), store)
+    finally:
+        store.close()
+
+    r = zero_paid.result
+    assert r.line.ingredient_cost is None and r.line.allowed_amount == 2800
+    # only the ingredient cost is reported as partial: a paid amount of zero is still an amount
+    assert [i.message.split(" is on only")[0] for i in r.issues if i.code == "partial_amounts"] == ["ingredient cost"]
+    # 2800 over 40 units is 70.00 per unit, 12.5% under ASP: inside the band, so price and structure agree
+    assert (r.financial_check.amount_field, r.financial_check.amount, r.financial_check.verdict) == ("allowed_amount", 2800, "HCPCS")
+    assert r.financial_check.comparisons[0].variance["HCPCS"] == pytest.approx(-0.125)
+    assert (r.inferred_basis, r.hcpcs_units, r.ndc_units, r.confidence) == ("HCPCS", 40, 16, "High")
+
+    # with the waste amount blank neither field is complete: no price check, structure alone gives Medium
+    b = blank.result
+    assert sum(i.code == "partial_amounts" for i in b.issues) == 2
+    assert b.line.allowed_amount is None and not (b.financial_check and b.financial_check.available)
+    assert (b.inferred_basis, b.hcpcs_units, b.ndc_units, b.confidence) == ("HCPCS", 40, 16, "Medium")
