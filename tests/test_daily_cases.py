@@ -916,3 +916,36 @@ def test_partly_filled_ingredient_cost_falls_back_to_allowed_and_zero_paid_waste
     assert sum(i.code == "partial_amounts" for i in b.issues) == 2
     assert b.line.allowed_amount is None and not (b.financial_check and b.financial_check.available)
     assert (b.inferred_basis, b.hcpcs_units, b.ndc_units, b.confidence) == ("HCPCS", 40, 16, "Medium")
+
+
+def test_dos_quarter_edges_are_inclusive_and_an_outside_dos_is_noted_without_losing_confidence(tmp_path):
+    """The first and last day of the loaded CMS quarter are covered; the days around it, or the same quarter a year off, get an info note only."""
+    from datetime import date
+
+    from converter.convert import convert_line
+    from tests.store_builder import asp, build_store, product, xw
+
+    vial = "55555-0100-01"  # 100 mg / 4 mL vial, 1 mg HCPCS unit: 25 HCPCS units per mL; crosswalk quarter 2026-Q4
+    store = build_store(
+        tmp_path,
+        [product(vial, "1 VIAL in 1 CARTON  / 4 mL in 1 VIAL", name="Quartertest", strength="25", strength_unit="mg/mL")],
+        [xw(vial, "J1234", "1 MG", 4, 1, 100, 100, "Quartertest")],
+        [asp("J1234", 10)],
+    )
+
+    def convert(dos):
+        return convert_line(ClaimLine(ndc=vial, quantity=200, hcpcs="J1234", date_of_service=dos, allowed_amount=2000.0), store)
+
+    inside = [date(2026, 10, 1), date(2026, 12, 31), None]  # no DOS: nothing to compare, so no note
+    outside = [date(2026, 9, 30), date(2027, 1, 1), date(2025, 11, 15)]
+    try:
+        results = {dos: convert(dos) for dos in inside + outside}
+    finally:
+        store.close()
+
+    for dos, r in results.items():
+        notes = [i for i in r.issues if i.code == "dos_outside_quarter"]
+        assert len(notes) == (1 if dos in outside else 0), dos
+        assert all(n.severity == "info" and "2026-Q4" in n.message for n in notes)
+        # the note never changes the answer: 200 mg = 8 mL, priced exactly at ASP
+        assert (r.inferred_basis, r.hcpcs_units, r.ndc_units, r.confidence) == ("HCPCS", 200, 8, "High"), dos
