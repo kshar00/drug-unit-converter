@@ -949,3 +949,36 @@ def test_dos_quarter_edges_are_inclusive_and_an_outside_dos_is_noted_without_los
         assert all(n.severity == "info" and "2026-Q4" in n.message for n in notes)
         # the note never changes the answer: 200 mg = 8 mL, priced exactly at ASP
         assert (r.inferred_basis, r.hcpcs_units, r.ndc_units, r.confidence) == ("HCPCS", 200, 8, "High"), dos
+
+
+def test_same_tied_quantity_is_guessed_as_ndc_without_a_hcpcs_code_and_as_hcpcs_with_one(tmp_path):
+    """A structural tie is guessed by billing convention: the HCPCS code on the line flips the basis; both stay Low and marked as guesses."""
+    from converter.aggregate import convert_lines
+    from converter.report import group_rows
+    from tests.store_builder import build_store, product, xw
+
+    bev = "50242-0060-01"  # 100 mg / 4 mL vial, 10 mg HCPCS unit: 2.5 HCPCS units per mL
+    store = build_store(
+        tmp_path,
+        [product(bev, "1 VIAL in 1 CARTON  / 4 mL in 1 VIAL", name="Bevtest", strength="25", strength_unit="mg/mL")],
+        [xw(bev, "J9035", "10 MG", 4, 1, 10, 10, "Bevtest")],
+    )
+    try:
+        # 35 is 8.75 vials read as mL and 3.5 vials read as HCPCS units: neither is whole, both are plausible sizes
+        groups = convert_lines([ClaimLine(ndc=bev, quantity=35), ClaimLine(ndc=bev, quantity=35, hcpcs="J9035")], store)
+        rows = group_rows(groups)
+    finally:
+        store.close()
+
+    pharmacy, medical = (g.result for g in groups)
+    assert (pharmacy.inferred_basis, pharmacy.ndc_units, pharmacy.hcpcs_units) == ("NDC", 35, 87.5)
+    assert (medical.inferred_basis, medical.ndc_units, medical.hcpcs_units) == ("HCPCS", 14, 35)
+    assert pharmacy.hcpcs == "J9035"  # the code still comes from the crosswalk, but doesn't make it a medical line
+
+    # each reason names the convention used and spells out the reading that was not chosen
+    assert "no HCPCS code" in pharmacy.reason and "14 NDC units = 35 HCPCS units" in pharmacy.reason
+    assert "has a HCPCS code" in medical.reason and "35 NDC units = 87.5 HCPCS units" in medical.reason
+
+    # the batch report carries the guess marker next to the confidence
+    assert rows["basis_is_guess"].tolist() == [True, True]
+    assert rows["confidence"].tolist() == ["Low", "Low"]
