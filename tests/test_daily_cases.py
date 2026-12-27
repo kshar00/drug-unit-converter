@@ -982,3 +982,48 @@ def test_same_tied_quantity_is_guessed_as_ndc_without_a_hcpcs_code_and_as_hcpcs_
     # the batch report carries the guess marker next to the confidence
     assert rows["basis_is_guess"].tolist() == [True, True]
     assert rows["confidence"].tolist() == ["Low", "Low"]
+
+
+def test_jw_waste_split_decides_only_while_exactly_one_reading_wastes_less_than_a_vial(tmp_path):
+    """Same 40-unit total, different JW split: waste settles the basis only if one reading discards under a full vial; exactly one vial fails."""
+    from converter.aggregate import convert_lines
+    from tests.store_builder import build_store, product, xw
+
+    bev = "50242-0060-01"  # 100 mg / 4 mL vial, 10 mg HCPCS unit: a vial is 4 NDC units or 10 HCPCS units
+    store = build_store(
+        tmp_path,
+        [product(bev, "1 VIAL in 1 CARTON  / 4 mL in 1 VIAL", name="Bevtest", strength="25", strength_unit="mg/mL")],
+        [xw(bev, "J9035", "10 MG", 4, 1, 10, 10, "Bevtest")],
+    )
+
+    def convert(waste):
+        base = dict(ndc=bev, hcpcs="J9035", claim_id="SYN-W")
+        (group,) = convert_lines(
+            [ClaimLine(quantity=40 - waste, **base), ClaimLine(quantity=waste, modifiers=("JW",), **base)], store
+        )
+        return group
+
+    try:
+        groups = {waste: convert(waste) for waste in (3, 4, 9, 10)}
+    finally:
+        store.close()
+
+    # waste in vials: (read as mL, read as HCPCS units)
+    vials = {w: (g.result.readings["NDC"].waste_items, g.result.readings["HCPCS"].waste_items) for w, g in groups.items()}
+    assert vials == {3: (0.75, 0.3), 4: (1, 0.4), 9: (2.25, 0.9), 10: (2.5, 1)}
+
+    # 40 is whole vials either way (10 or 4), so only the waste can tell the readings apart
+    for waste in (4, 9):
+        r = groups[waste].result
+        assert (r.inferred_basis, r.basis_is_guess, r.confidence) == ("HCPCS", False, "Medium"), waste
+        assert "would discard at least one whole item" in r.reason
+    # 3: both readings waste part of a vial; 10: both would discard at least a full one. No evidence, so a guess
+    for waste in (3, 10):
+        r = groups[waste].result
+        assert (r.inferred_basis, r.basis_is_guess, r.confidence) == ("HCPCS", True, "Low"), waste
+
+    # the total converts the same way every time, and the waste line keeps its own share
+    for waste, g in groups.items():
+        assert (g.result.ndc_units, g.result.hcpcs_units) == (16, 40)
+        assert [(s.role, s.hcpcs_units, s.ndc_units) for s in g.lines] == [
+            ("administered", 40 - waste, pytest.approx((40 - waste) / 2.5)), ("waste", waste, pytest.approx(waste / 2.5))]
