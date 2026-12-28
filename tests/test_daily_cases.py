@@ -1027,3 +1027,43 @@ def test_jw_waste_split_decides_only_while_exactly_one_reading_wastes_less_than_
         assert (g.result.ndc_units, g.result.hcpcs_units) == (16, 40)
         assert [(s.role, s.hcpcs_units, s.ndc_units) for s in g.lines] == [
             ("administered", 40 - waste, pytest.approx((40 - waste) / 2.5)), ("waste", waste, pytest.approx(waste / 2.5))]
+
+
+def test_decided_kq_partner_overturns_a_wrong_best_guess_on_the_kp_line(tmp_path):
+    """A KP line billed in mL is first guessed as HCPCS units; its decided KQ partner flips it to NDC units and clears the guess."""
+    from converter.aggregate import convert_lines
+    from tests.store_builder import asp, build_store, product, xw
+
+    combo = "00487-9801-30"  # albuterol 2.5 mg + ipratropium 0.5 mg per 3 mL vial, 30 vials (90 mL)
+    store = build_store(
+        tmp_path,
+        [product(combo, "30 VIAL in 1 CARTON (0487-9801-30)  / 3 mL in 1 VIAL", name="Combotest",
+                 form="SOLUTION", strength="2.5; .5", strength_unit="mg/3mL; mg/3mL")],
+        [xw(combo, "J7613", "1 MG", 3, 30, 2.5, 75, "Combotest"),
+         xw(combo, "J7644", "1 MG", 3, 30, 0.5, 15, "Combotest")],
+        [asp("J7613", 0.05), asp("J7644", 0.25)],
+    )
+    # one 90 mL carton: the KP line carries 90 (mL), the KQ line 15 (HCPCS units); both are paid at ASP
+    kp_line = ClaimLine(ndc=combo, quantity=90, hcpcs="J7613", modifiers=("KP",), claim_id="SYN-KPQ", allowed_amount=75 * 0.05)
+    kq_line = ClaimLine(ndc=combo, quantity=15, hcpcs="J7644", modifiers=("KQ",), claim_id="SYN-KPQ", allowed_amount=15 * 0.25)
+    try:
+        (alone,) = convert_lines([kp_line], store)
+        kp, kq = convert_lines([kp_line, kq_line], store)
+    finally:
+        store.close()
+
+    # alone, 0.83 units per mL is too close to 1 for the price to separate the readings: the medical-line guess is wrong
+    assert (alone.result.inferred_basis, alone.result.basis_is_guess) == ("HCPCS", True)
+    assert alone.result.ndc_units == pytest.approx(108, rel=1e-4)
+
+    # the KQ line is decided on its own evidence, and only the NDC reading of the KP line gives the same 90 mL
+    assert (kq.result.inferred_basis, kq.result.basis_is_guess) == ("HCPCS", False)
+    assert kq.result.ndc_units == pytest.approx(90, rel=1e-4)
+    assert (kp.result.inferred_basis, kp.result.basis_is_guess) == ("NDC", False)
+    assert kp.result.ndc_units == 90 and kp.result.hcpcs_units == pytest.approx(75, rel=1e-4)
+
+    # the line breakdown is recomputed and the guess wording is gone, but a combination product still ends Low
+    (share,) = kp.lines
+    assert share.ndc_units == 90 and share.hcpcs_units == pytest.approx(75, rel=1e-4)
+    assert "KP/KQ partner" in kp.result.reason and "best guess" not in kp.result.reason
+    assert kp.result.confidence == "Low"
