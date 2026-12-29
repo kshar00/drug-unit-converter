@@ -1067,3 +1067,42 @@ def test_decided_kq_partner_overturns_a_wrong_best_guess_on_the_kp_line(tmp_path
     assert share.ndc_units == 90 and share.hcpcs_units == pytest.approx(75, rel=1e-4)
     assert "KP/KQ partner" in kp.result.reason and "best guess" not in kp.result.reason
     assert kp.result.confidence == "Low"
+
+
+def test_csv_unit_spellings_and_a_blank_unit_do_not_count_as_mixed_units_in_a_group(tmp_path):
+    """'Milliliter' + 'mL', or 'mL' + blank, is one unit for a JW group and still breaks the tie; 'mL' + 'UN' is mixed and drops a level."""
+    from converter.aggregate import convert_lines
+    from tests.store_builder import build_store, product, xw
+
+    ndc = "50242-0060-01"  # 100 mg / 4 mL vial, 10 mg per HCPCS unit: factor 2.5
+    store = build_store(
+        tmp_path,
+        [product(ndc, "1 VIAL, SINGLE-DOSE in 1 CARTON (50242-060-01)  / 4 mL in 1 VIAL, SINGLE-DOSE",
+                 name="Bevtest", strength="25", strength_unit="mg/mL")],
+        [xw(ndc, "J9035", "10 MG", 4, 1, 10, 10, "Bevtest")],
+    )
+    # 37 + 3 JW = 40 is a structural tie (whole vials and a partial vial of waste either way)
+    pairs = {"spelling": ("Milliliter", "mL"), "blank": ("mL", ""), "mixed": ("mL", "UN"), "none": ("", "")}
+    df = pd.DataFrame([
+        {"claim_id": claim, "ndc": ndc, "qty": qty, "hcpcs": "J9035", "dos": "2026-11-05", "modifier": mod, "uom": uom}
+        for claim, units in pairs.items()
+        for qty, mod, uom in (("37", "", units[0]), ("3", "JW", units[1]))
+    ])
+    try:
+        lines, errors, ignored = lines_from_dataframe(df)
+        groups = {g.key[0]: g.result for g in convert_lines(lines, store)}
+    finally:
+        store.close()
+
+    assert not errors and not ignored and set(groups) == set(pairs)
+    flags = {claim: {i.code: i.severity for i in r.issues} for claim, r in groups.items()}
+    # without a unit the tie is only a guess; the mL hint settles it, however it is spelled
+    assert (groups["none"].inferred_basis, groups["none"].basis_is_guess) == ("HCPCS", True)
+    for claim in ("spelling", "blank"):
+        r = groups[claim]
+        assert (r.inferred_basis, r.basis_is_guess, r.confidence) == ("NDC", False, "Medium"), claim
+        assert (r.ndc_units, r.hcpcs_units) == (40, 100), claim
+        assert "uom_mixed" not in flags[claim], claim
+    # genuinely different units keep the administered line's hint but cost one level
+    assert flags["mixed"]["uom_mixed"] == "penalty"
+    assert (groups["mixed"].inferred_basis, groups["mixed"].confidence) == ("NDC", "Low")
