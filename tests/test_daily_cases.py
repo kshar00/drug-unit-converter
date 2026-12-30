@@ -1106,3 +1106,38 @@ def test_csv_unit_spellings_and_a_blank_unit_do_not_count_as_mixed_units_in_a_gr
     # genuinely different units keep the administered line's hint but cost one level
     assert flags["mixed"]["uom_mixed"] == "penalty"
     assert (groups["mixed"].inferred_basis, groups["mixed"].confidence) == ("NDC", "Low")
+
+
+def test_price_fitting_an_impossible_fractional_hcpcs_reading_falls_back_to_an_ndc_guess(tmp_path):
+    """2.5 units can't be HCPCS units: a price that fits that reading turns a firm NDC answer into a Low guess, never into HCPCS."""
+    from converter.convert import convert_line
+    from tests.store_builder import asp, build_store, product, xw
+
+    ndc = "50242-0060-01"  # 100 mg / 4 mL vial, 10 mg per HCPCS unit: factor 2.5
+    store = build_store(
+        tmp_path,
+        [product(ndc, "1 VIAL, SINGLE-DOSE in 1 CARTON (50242-060-01)  / 4 mL in 1 VIAL, SINGLE-DOSE",
+                 name="Bevtest", strength="25", strength_unit="mg/mL")],
+        [xw(ndc, "J9035", "10 MG", 4, 1, 10, 10, "Bevtest")],
+        [asp("J9035", 70, "10 MG")],
+    )
+    # allowed amount: none / 70 x 6.25 HCPCS units (2.5 mL) / 70 x 2.5 HCPCS units (not billable)
+    try:
+        unpriced, fits_ndc, fits_hcpcs = (
+            convert_line(ClaimLine(ndc=ndc, quantity=2.5, hcpcs="J9035", allowed_amount=amount), store)
+            for amount in (None, 437.50, 175.00)
+        )
+    finally:
+        store.close()
+
+    # the numbers are the same every time, even though the HCPCS code would normally favour HCPCS units
+    for r in (unpriced, fits_ndc, fits_hcpcs):
+        assert (r.inferred_basis, r.ndc_units, r.hcpcs_units) == ("NDC", 2.5, 6.25)
+    # only the confidence reacts to the price
+    assert (unpriced.confidence, unpriced.basis_is_guess) == ("Medium", False)
+    assert (fits_ndc.confidence, fits_ndc.basis_is_guess) == ("High", False)
+    assert (fits_hcpcs.confidence, fits_hcpcs.basis_is_guess) == ("Low", True)
+    # the conflict is explained and the check itself still reports what the price said
+    assert fits_hcpcs.financial_check.verdict == "HCPCS"
+    assert "structurally impossible" in fits_hcpcs.reason
+    assert "the other reading is not possible" in fits_hcpcs.reason
