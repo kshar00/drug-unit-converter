@@ -1141,3 +1141,44 @@ def test_price_fitting_an_impossible_fractional_hcpcs_reading_falls_back_to_an_n
     assert fits_hcpcs.financial_check.verdict == "HCPCS"
     assert "structurally impossible" in fits_hcpcs.reason
     assert "the other reading is not possible" in fits_hcpcs.reason
+
+
+def test_group_fee_is_stripped_only_when_every_line_states_it_and_a_zero_fee_counts(tmp_path):
+    """Fees sum across a JW group before stripping ($0.00 counts); a blank fee on one line leaves the allowed amount gross, with a note."""
+    from converter.aggregate import convert_lines
+    from tests.store_builder import asp, build_store, product, xw
+
+    ndc = "50242-0060-01"  # 100 mg / 4 mL vial, 10 mg per HCPCS unit: factor 2.5
+    store = build_store(
+        tmp_path,
+        [product(ndc, "1 VIAL, SINGLE-DOSE in 1 CARTON (50242-060-01)  / 4 mL in 1 VIAL, SINGLE-DOSE",
+                 name="Bevtest", strength="25", strength_unit="mg/mL")],
+        [xw(ndc, "J9035", "10 MG", 4, 1, 10, 10, "Bevtest")],
+        [asp("J9035", 70, "10 MG")],
+    )
+    # 37 + 3 JW = 40 HCPCS units at 70 = 2,800 net; every claim allows 3,000 gross including 200 of fees
+    fees = {"split": (150, 50), "zero": (200, 0), "blank": (200, None)}
+    lines = [
+        ClaimLine(claim_id=claim, ndc=ndc, quantity=qty, hcpcs="J9035", modifiers=mods, allowed_amount=allowed, fee=fee)
+        for claim, pair in fees.items()
+        for qty, mods, allowed, fee in ((37, (), 2750, pair[0]), (3, ("JW",), 250, pair[1]))
+    ]
+    try:
+        groups = {g.key[0]: g.result for g in convert_lines(lines, store)}
+    finally:
+        store.close()
+
+    for claim, r in groups.items():
+        assert (r.inferred_basis, r.ndc_units, r.hcpcs_units) == ("HCPCS", 16, 40), claim
+    for claim in ("split", "zero"):
+        r = groups[claim]
+        assert (r.financial_check.fee_stripped, r.financial_check.amount) == (200, 2800), claim
+        assert r.price_summary[0]["variance_pct"] == 0, claim
+        assert r.confidence == "Medium", claim
+        assert "partial_amounts" not in {i.code for i in r.issues}, claim
+    # the known 200 is not guessed to be the whole fee: the gross amount is tested, with an info note
+    r = groups["blank"]
+    assert (r.financial_check.fee_stripped, r.financial_check.amount) == (None, 3000)
+    assert r.price_summary[0]["variance_pct"] == 7.1
+    assert {i.code: i.severity for i in r.issues}["partial_amounts"] == "info"
+    assert r.confidence == "Medium"  # 7% is still well inside the band
