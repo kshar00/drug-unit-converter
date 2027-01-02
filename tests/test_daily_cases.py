@@ -1182,3 +1182,18 @@ def test_group_fee_is_stripped_only_when_every_line_states_it_and_a_zero_fee_cou
     assert r.price_summary[0]["variance_pct"] == 7.1
     assert {i.code: i.severity for i in r.issues}["partial_amounts"] == "info"
     assert r.confidence == "Medium"  # 7% is still well inside the band
+
+
+def test_short_ndc_accepts_six_to_nine_digits_and_rejects_five_or_hyphen_layouts_with_wrong_segments():
+    """Short NDCs zero-pad from 6 digits up; 5 digits, 12 digits and off-layout hyphen segments are refused."""
+    from converter.ndc import NDCFormatError, normalize_ndc
+
+    six = normalize_ndc("143361")
+    assert six.ndc11 == "00000143361" and six.source_format == "short" and six.warnings
+    nine = normalize_ndc("214336100")
+    assert nine.ndc11 == "00214336100" and not nine.is_ambiguous
+    # spaces around and inside hyphenated forms are ignored
+    assert normalize_ndc(" 0002 - 1433 - 61 ").ndc11 == "00002143361"
+    for bad in ("14336", "123456789012", "12345-678-901", "1234-123-12", "00002-1433-61-1"):
+        with pytest.raises(NDCFormatError):
+            normalize_ndc(bad)
