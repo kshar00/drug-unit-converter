@@ -1197,3 +1197,37 @@ def test_short_ndc_accepts_six_to_nine_digits_and_rejects_five_or_hyphen_layouts
     for bad in ("14336", "123456789012", "12345-678-901", "1234-123-12", "00002-1433-61-1"):
         with pytest.raises(NDCFormatError):
             normalize_ndc(bad)
+
+
+def test_thousand_package_limit_is_inclusive_and_a_quantity_impossible_both_ways_is_never_guessed(tmp_path):
+    """1,000 packages is still possible, 1,001 rules the reading out; when both readings are ruled out no basis is guessed."""
+    from converter.convert import convert_line
+    from tests.store_builder import build_store, product, xw
+
+    ndc = "00006-3026-02"  # 100 mg / 4 mL vial, 1 mg per HCPCS unit: 25 units per mL, 100 per vial
+    store = build_store(
+        tmp_path,
+        [product(ndc, "1 VIAL, SINGLE-USE in 1 CARTON (0006-3026-02)  / 4 mL in 1 VIAL, SINGLE-USE",
+                 name="Pembrotest", strength="25", strength_unit="mg/mL")],
+        [xw(ndc, "J9271", "1 MG", 4, 1, 100, 100, "Pembrotest")],
+    )
+    try:
+        at_limit, over, typo, fractional = (
+            convert_line(ClaimLine(ndc=ndc, quantity=q, hcpcs="J9271"), store) for q in (4000, 4004, 100_100, 4004.5)
+        )
+    finally:
+        store.close()
+
+    # 4,000 mL is exactly 1,000 vials: both readings stay possible, so it is only a convention guess
+    assert at_limit.readings["NDC"].packages == 1000 and at_limit.readings["NDC"].feasible
+    assert (at_limit.inferred_basis, at_limit.basis_is_guess, at_limit.confidence) == ("HCPCS", True, "Low")
+    # one vial more rules the mL reading out, which makes HCPCS a firm structural answer
+    assert not over.readings["NDC"].feasible
+    assert (over.inferred_basis, over.basis_is_guess, over.confidence) == ("HCPCS", False, "Medium")
+    assert (over.ndc_units, over.hcpcs_units) == (160.16, 4004)
+    # ruled out both ways (1,001 vials even as HCPCS units, or a fractional count): no numbers are presented as the answer
+    for r in (typo, fractional):
+        assert not any(reading.feasible for reading in r.readings.values())
+        assert (r.inferred_basis, r.ndc_units, r.hcpcs_units) == (None, None, None)
+        assert not r.basis_is_guess and r.confidence == "Low"
+        assert "neither reading is plausible" in r.reason and "not credible" in r.reason
